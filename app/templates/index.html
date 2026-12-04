@@ -83,6 +83,75 @@
   <button type="submit">恢复应答</button>
 </form>
 
+<h2>低功耗模式（空闲休眠演练，作用于样例交换机）</h2>
+<form method="post" action="{{ url_for('lpm_config') }}">
+  空闲多久休眠(秒) <input class="narrow" type="number" name="idle_timeout_s" step="any" min="0"
+    value="{{ lpm.idle_timeout_s if lpm else 2 }}">
+  每次唤醒耗时(秒) <input class="narrow" type="number" name="wake_time_s" step="any" min="0.05"
+    value="{{ lpm.wake_time_s if lpm else 3 }}">
+  发送线速(Mbps) <input type="number" name="lpm_line_rate_mbps" step="any" min="0.1"
+    value="{{ (lpm.line_rate_bps / 1e6) | round(4) if lpm else 1000 }}">
+  <br>
+  {% for i in range(1, max_bursts + 1) %}
+  突发{{ i }}：到达时刻(秒) <input class="narrow" type="number" name="burst{{ i }}_at" step="any" min="0"
+      value="{{ [4, 5.5, ''][loop.index0] }}">
+  字节数 <input type="number" name="burst{{ i }}_bytes" min="1"
+      value="{{ [500000, 300000, ''][loop.index0] }}">
+  {% endfor %}
+  <button type="submit">启动低功耗演练</button>
+</form>
+<form class="inline" method="post" action="{{ url_for('lpm_off') }}">
+  <button type="submit">关闭低功耗模式</button>
+</form>
+<p class="muted">突发到达时刻从"启动"起算；整行留空表示不用该笔（最多 {{ max_bursts }} 笔）。
+启动后样例交换机以突发代替持续流量：队列发空无积压才开始计空闲，空闲超时端口休眠；
+休眠中来流量立即唤醒（满足第一笔到达后 1 秒内开始唤醒），等待与唤醒期间到达的突发共用本次唤醒；
+唤醒完成后按到达顺序以设定线速发送，只有发出的字节才进 32 位计数器（启动时计数器清零）。</p>
+
+{% if lpm %}
+<div class="cards">
+  <div class="card">
+    <div class="k">端口低功耗状态</div>
+    <div class="v {{ 'warn' if lpm.state != 'active' else 'ok' }}">
+      {{ {'active': '活跃', 'sleeping': '休眠中', 'waking': '唤醒中'}[lpm.state] }}</div>
+    <div class="muted">
+      {% if lpm.state == 'active' %}空闲已计时 {{ lpm.idle_elapsed_s }} / {{ lpm.idle_timeout_s }} s
+      {% elif lpm.state == 'waking' %}唤醒剩余 {{ lpm.wake_remaining_s }} s
+      {% else %}休眠中，等待突发到达{% endif %}
+      ｜ 演练已进行 {{ lpm.elapsed_s }} s</div>
+  </div>
+  <div class="card">
+    <div class="k">端口累计休眠时间</div>
+    <div class="v">{{ lpm.sleep_total_s }} s</div>
+    <div class="muted">含正在进行的本次休眠</div>
+  </div>
+  <div class="card">
+    <div class="k">积压 / 已发出字节</div>
+    <div class="v">{{ lpm.backlog_bytes | fmt_bytes }} ｜ {{ lpm.sent_bytes_total | fmt_bytes }}</div>
+    <div class="muted">只有发出的字节才进 32 位计数器</div>
+  </div>
+</div>
+<table>
+  <tr><th>突发</th><th>计划到达(s)</th><th>实际到达(s)</th><th>字节数</th><th>状态</th>
+      <th>开始发送(s)</th><th>发完(s)</th><th>到达→开始发送等待(s)</th></tr>
+  {% for b in lpm.bursts %}
+  <tr>
+    <td>#{{ b.i }}</td>
+    <td>{{ b.plan_at_s }}</td>
+    <td>{{ b.arrived_at_s if b.arrived_at_s is not none else '—' }}</td>
+    <td>{{ b.bytes | fmt_bytes }}</td>
+    <td class="{{ 'ok' if b.state == 'done' else ('warn' if b.state in ['queued', 'sending'] else '') }}">
+      {{ {'pending': '待到达', 'queued': '排队等待', 'sending': '发送中', 'done': '已发完'}[b.state] }}</td>
+    <td>{{ b.start_send_at_s if b.start_send_at_s is not none else '—' }}</td>
+    <td>{{ b.done_at_s if b.done_at_s is not none else '—' }}</td>
+    <td>{{ b.wait_s if b.wait_s is not none else '—' }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="muted">低功耗模式未启用，样例交换机按持续流量递增计数器。</p>
+{% endif %}
+
 <h2>样例交换机状态</h2>
 {% if switch %}
 <table>

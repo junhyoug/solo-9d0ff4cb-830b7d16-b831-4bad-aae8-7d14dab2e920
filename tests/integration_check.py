@@ -145,6 +145,84 @@ def main():
     set_config(1000, 200, 0.5)
     wait_for("调高限额后恢复测速", rate_ok, 10)
 
+    print("== 8. 低功耗演练：两笔突发先后落在休眠和唤醒期间 ==")
+    # 空闲 1.5s 休眠、唤醒耗时 3s、线速 1Gbps；
+    # 突发1 t=2.5s 到达（落在休眠期间），突发2 t=3.5s 到达（落在唤醒期间）
+    post_form("/lpm/config", {
+        "idle_timeout_s": 1.5, "wake_time_s": 3, "lpm_line_rate_mbps": 1000,
+        "burst1_at": 2.5, "burst1_bytes": 500000,
+        "burst2_at": 3.5, "burst2_bytes": 300000,
+        "burst3_at": "", "burst3_bytes": "",
+    })
+    t0 = time.time()
+
+    def lpm():
+        return (app_state().get("switch") or {}).get("lpm") or {}
+
+    def lpm_state():
+        return lpm().get("state")
+
+    def burst(i):
+        bursts = lpm().get("bursts") or []
+        return bursts[i] if len(bursts) > i else {}
+
+    def all_done():
+        bs = lpm().get("bursts") or []
+        return len(bs) == 2 and all(b["state"] == "done" for b in bs)
+
+    wait_for("无积压空闲超时后端口休眠",
+             lambda: lpm_state() == "sleeping", 4, poll_s=0.15)
+    t_sleep = time.time() - t0
+    check("休眠发生在空闲阈值（1.5s）附近", 1.0 <= t_sleep <= 2.4,
+          "t=%.2fs" % t_sleep)
+
+    wait_for("突发1 在休眠期间到达并触发唤醒",
+             lambda: lpm_state() == "waking", 4, poll_s=0.15)
+    v = lpm()
+    b1 = v["bursts"][0]
+    check("突发1 到达后 1 秒内开始唤醒",
+          b1["arrived_at_s"] is not None and v["wake_started_at_s"] is not None
+          and v["wake_started_at_s"] - b1["arrived_at_s"] <= 1.0,
+          "arrived=%.2fs wake_started=%.2fs"
+          % (b1["arrived_at_s"], v["wake_started_at_s"]))
+
+    wait_for("突发2 在唤醒期间到达",
+             lambda: burst(1).get("arrived_at_s") is not None, 4, poll_s=0.15)
+    v = lpm()
+    check("突发2 到达时端口仍在唤醒中（共用本次唤醒）",
+          v["state"] == "waking" and v["wake_remaining_s"] > 0,
+          "state=%s wake_remaining=%.2f" % (v["state"], v["wake_remaining_s"]))
+
+    wait_for("唤醒完成后两笔突发均发完", all_done, 6, poll_s=0.2)
+    v = lpm()
+    b1, b2 = v["bursts"]
+    check("突发1 等待≈3s（到达→唤醒完成）",
+          b1["wait_s"] is not None and abs(b1["wait_s"] - 3.0) <= 0.6,
+          "wait=%s" % b1["wait_s"])
+    check("突发2 等待≈2s（共用唤醒）",
+          b2["wait_s"] is not None and abs(b2["wait_s"] - 2.0) <= 0.6,
+          "wait=%s" % b2["wait_s"])
+    check("按到达顺序发送（FIFO）",
+          b1["start_send_at_s"] <= b2["start_send_at_s"],
+          "#1@%s #2@%s" % (b1["start_send_at_s"], b2["start_send_at_s"]))
+    counter_now = sw_state()["counter"]
+    check("计数器==两笔字节之和（只有发出的字节进 32 位计数器）",
+          counter_now == 800000, "counter=%d" % counter_now)
+    check("端口累计休眠时间≥0.8s（第一段 1.5s→2.5s）",
+          v["sleep_total_s"] >= 0.8, "sleep_total=%.2f" % v["sleep_total_s"])
+
+    wait_for("发完无积压后再次空闲休眠",
+             lambda: lpm_state() == "sleeping", 5, poll_s=0.2)
+    time.sleep(1.5)  # 让第二段休眠累计一段时间
+    v = lpm()
+    check("累计休眠时间继续增长（第二段休眠计入）",
+          v["sleep_total_s"] >= 2.0, "sleep_total=%.2f" % v["sleep_total_s"])
+
+    print("== 9. 关闭低功耗，恢复持续流量 ==")
+    post_form("/lpm/off", {})
+    set_config(1000, 200, 0.5, traffic_mbps=300)
+    wait_for("关闭低功耗后恢复持续流量测速", rate_ok, 10)
+
     print()
     if failures:
         print("共 %d 项未通过: %s" % (len(failures), failures))

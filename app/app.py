@@ -3,6 +3,8 @@
 自动轮询本地样例交换机的 32 位字节计数器，按端口线速解算速率；
 滚动 60 秒查询限额（漏答照样占额度）；网页可设置线速/限额/间隔/
 模拟流量，并可注入"设备重启""不应答"两类故障。
+低功耗演练：可设空闲休眠阈值、唤醒耗时与最多三笔突发（到达时刻+
+字节数），页面展示端口累计休眠时间与每笔突发的发送等待。
 """
 import os
 import threading
@@ -18,6 +20,7 @@ SWITCH_URL = os.environ.get("SWITCH_URL", "http://localhost:8001").rstrip("/")
 POLL_TIMEOUT_S = float(os.environ.get("POLL_TIMEOUT_S", "2.0"))
 QUOTA_WINDOW_S = 60.0          # 滚动限额窗口
 HISTORY_LEN = 200              # 页面保留的轮询记录条数
+MAX_BURSTS = 3                 # 低功耗演练最多突发笔数
 
 app = Flask(__name__)
 app.secret_key = os.urandom(16)
@@ -227,6 +230,8 @@ def index():
         wrap_risk=max_bytes >= COUNTER_MODULUS,
         traffic_mbps=("%g" % (switch["traffic_bps"] / 1e6)) if switch else "",
         switch=switch,
+        lpm=(switch.get("lpm") if switch else None),
+        max_bursts=MAX_BURSTS,
         history=snap["history"][-40:][::-1],
     )
 
@@ -244,6 +249,7 @@ def api_state():
         "last_rate_bps": snap["last_rate_bps"],
         "last_rate_ts": snap["last_rate_ts"],
         "history": snap["history"][-50:],
+        "switch": _switch_state(),  # 含低功耗演练状态，供自测脚本断言
     })
 
 
@@ -317,6 +323,60 @@ def inject_resume():
         flash("已恢复样例交换机应答")
     except requests.RequestException as exc:
         flash("恢复指令发送失败：%s" % exc)
+    return redirect(url_for("index"))
+
+
+# ---------------------------------------------------------------- 低功耗演练
+
+@app.route("/lpm/config", methods=["POST"])
+def lpm_config():
+    form = request.form
+    try:
+        idle_s = float(form.get("idle_timeout_s", ""))
+        wake_s = float(form.get("wake_time_s", ""))
+        line_mbps = float(form.get("lpm_line_rate_mbps", ""))
+        if not (0 <= idle_s <= 3600):
+            raise ValueError("空闲休眠阈值超出范围")
+        if not (0.05 <= wake_s <= 3600):
+            raise ValueError("唤醒耗时超出范围")
+        if not (0.1 <= line_mbps <= 10_000_000):
+            raise ValueError("发送线速超出范围")
+        bursts = []
+        for i in range(1, MAX_BURSTS + 1):
+            at = form.get("burst%d_at" % i, "").strip()
+            size = form.get("burst%d_bytes" % i, "").strip()
+            if not at and not size:
+                continue  # 整行留空 = 不用这笔
+            at_f = float(at)
+            nbytes = int(float(size))
+            if not (0 <= at_f <= 3600):
+                raise ValueError("突发%d 到达时刻超出范围" % i)
+            if not (1 <= nbytes <= 10**12):
+                raise ValueError("突发%d 字节数超出范围" % i)
+            bursts.append({"at": at_f, "bytes": nbytes})
+    except (ValueError, TypeError):
+        flash("低功耗参数无效，未应用")
+        return redirect(url_for("index"))
+    payload = {"idle_timeout_s": idle_s, "wake_time_s": wake_s,
+               "line_rate_bps": line_mbps * 1e6, "bursts": bursts}
+    try:
+        r = requests.post(SWITCH_URL + "/control/lpm", json=payload, timeout=3)
+        r.raise_for_status()
+        flash("低功耗演练已启动：空闲 %gs 休眠，唤醒耗时 %gs，线速 %g Mbps，%d 笔突发"
+              "（样例交换机计数器已清零，此后只累计实际发出的字节）"
+              % (idle_s, wake_s, line_mbps, len(bursts)))
+    except requests.RequestException as exc:
+        flash("低功耗设置失败：%s" % exc)
+    return redirect(url_for("index"))
+
+
+@app.route("/lpm/off", methods=["POST"])
+def lpm_off():
+    try:
+        requests.post(SWITCH_URL + "/control/lpm/off", timeout=3)
+        flash("已关闭低功耗演练，样例交换机恢复持续流量模式")
+    except requests.RequestException as exc:
+        flash("关闭低功耗演练失败：%s" % exc)
     return redirect(url_for("index"))
 
 
